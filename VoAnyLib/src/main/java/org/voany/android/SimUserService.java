@@ -25,15 +25,56 @@ public class SimUserService extends ISimBridge.Stub {
             initializer.getMethod("setTelephonyServiceManager", manager)
                     .invoke(null, manager.getConstructor().newInstance());
         }
-        shell = context.createPackageContext("com.android.shell", 0);
-        // createPackageContext inherits the caller's op package and attribution.
-        // Telephony verifies both against the shell UID, so replace both together.
-        java.lang.reflect.Field opPackage = shell.getClass().getDeclaredField("mOpPackageName");
-        opPackage.setAccessible(true); opPackage.set(shell, "com.android.shell");
-        java.lang.reflect.Field attribution = shell.getClass().getDeclaredField("mAttributionSource");
-        attribution.setAccessible(true);
-        attribution.set(shell, new AttributionSource.Builder(android.os.Process.myUid())
-                .setPackageName("com.android.shell").build());
+
+        int uid = android.os.Process.myUid();
+        String pkg = resolvePackageForUid(context, uid);
+
+        Context base;
+        try {
+            base = pkg.equals(context.getPackageName())
+                    ? context
+                    : context.createPackageContext(pkg, 0);
+        } catch (Exception ignored) {
+            base = context;
+            pkg = context.getPackageName();
+        }
+        shell = base;
+
+        try {
+            java.lang.reflect.Field opPackage = shell.getClass().getDeclaredField("mOpPackageName");
+            opPackage.setAccessible(true);
+            opPackage.set(shell, pkg);
+        } catch (ReflectiveOperationException ignored) { }
+
+        try {
+            java.lang.reflect.Field attribution = shell.getClass().getDeclaredField("mAttributionSource");
+            attribution.setAccessible(true);
+            attribution.set(shell, new AttributionSource.Builder(uid)
+                    .setPackageName(pkg)
+                    .build());
+        } catch (ReflectiveOperationException ignored) { }
+    }
+
+    private static String resolvePackageForUid(Context context, int uid) {
+        if (uid == 2000) {
+            return "com.android.shell";
+        }
+        if (uid == 0) {
+            try {
+                String[] pkgs = context.getPackageManager().getPackagesForUid(0);
+                if (pkgs != null) {
+                    for (String p : pkgs) {
+                        if ("android".equals(p)) return p;
+                    }
+                    if (pkgs.length > 0 && pkgs[0] != null && !pkgs[0].isEmpty()) {
+                        return pkgs[0];
+                    }
+                }
+            } catch (RuntimeException ignored) { }
+            return "android";
+        }
+        String self = context.getPackageName();
+        return (self != null && !self.isEmpty()) ? self : "android";
     }
 
     private TelephonyManager phone(int id) {
@@ -107,11 +148,13 @@ public class SimUserService extends ISimBridge.Stub {
         for (SubscriptionInfo info : subscriptions()) {
             if (info.getSubscriptionId() == id) slot = info.getSimSlotIndex();
         }
-        int state = shell.getSystemService(TelephonyManager.class).getSimState(slot);
-        b.putInt("slot",slot);
+        int state = slot >= 0
+                ? shell.getSystemService(TelephonyManager.class).getSimState(slot)
+                : tm.getSimState();
+        b.putInt("slot", slot);
         b.putBoolean("ready", state == TelephonyManager.SIM_STATE_READY);
         b.putInt("simState", state);
-        Bundle registration=registration(tm.getServiceState());
+        Bundle registration = registration(tm.getServiceState());
         b.putAll(registration);
         String operator = tm.getSimOperator();
         if (operator != null && operator.matches("[0-9]{5,6}")) {
@@ -119,7 +162,12 @@ public class SimUserService extends ISimBridge.Stub {
                     Integer.parseInt(operator.substring(3))) + ".mcc" + operator.substring(0, 3)
                     + ".3gppnetwork.org";
             b.putString("epdg", "epdg." + realm.replace(".3gppnetwork.org", ".pub.3gppnetwork.org"));
-            String imsi = tm.getSubscriberId();
+            String imsi = null;
+            try {
+                imsi = tm.getSubscriberId();
+            } catch (SecurityException e) {
+                android.util.Log.w("VoAnySim", "getSubscriberId denied for uid=" + android.os.Process.myUid(), e);
+            }
             if (imsi != null && imsi.matches("[0-9]{5,15}")) {
                 b.putString("nai", "0" + imsi + "@nai." + realm);
                 String domain = realm.replace("epc.", "ims.");
@@ -130,18 +178,24 @@ public class SimUserService extends ISimBridge.Stub {
             }
         }
         try {
-            String impi = (String)TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
-            String domain = (String)TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
-            String[] impus = (String[])TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
+            String impi = (String) TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
+            String domain = (String) TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
+            String[] impus = (String[]) TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
             if (impi != null && !impi.isEmpty() && domain != null && !domain.isEmpty()
                     && impus != null && impus.length > 0 && impus[0] != null && !impus[0].isEmpty()) {
-                b.putString("impi", impi); b.putString("impu", impus[0]); b.putString("imsDomain", domain);
+                b.putString("impi", impi);
+                b.putString("impu", impus[0]);
+                b.putString("imsDomain", domain);
                 b.putString("imsIdentitySource", "ISIM");
             }
         } catch (ReflectiveOperationException ignored) { }
         try {
-            String smsc=shell.getSystemService(android.telephony.SmsManager.class).createForSubscriptionId(id).getSmscAddress();
-            if(smsc!=null){smsc=smsc.trim();if(smsc.matches("\\+?[0-9]{1,20}"))b.putString("smsc",smsc);}
+            String smsc = shell.getSystemService(android.telephony.SmsManager.class)
+                    .createForSubscriptionId(id).getSmscAddress();
+            if (smsc != null) {
+                smsc = smsc.trim();
+                if (smsc.matches("\\+?[0-9]{1,20}")) b.putString("smsc", smsc);
+            }
         } catch (RuntimeException ignored) { }
         String psiSmsc = psiSmscCache.computeIfAbsent(id, k -> {
             String found = readPsiSmsc(tm);
