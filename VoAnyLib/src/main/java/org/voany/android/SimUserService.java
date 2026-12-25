@@ -2,12 +2,15 @@ package org.voany.android;
 
 import android.content.Context;
 import android.content.AttributionSource;
+import android.os.Binder;
 import android.os.Bundle;
+import android.os.Process;
 import android.telephony.ServiceState;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.util.Base64;
+import android.util.Log;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -15,6 +18,7 @@ import java.util.List;
 
 /** Runs in Shizuku's shell process; callers cannot select arbitrary Binder operations. */
 public class SimUserService extends ISimBridge.Stub {
+    private static final String TAG = "VoAnySim";
     private final Context shell;
 
     public SimUserService(Context context) throws Exception {
@@ -25,24 +29,39 @@ public class SimUserService extends ISimBridge.Stub {
             initializer.getMethod("setTelephonyServiceManager", manager)
                     .invoke(null, manager.getConstructor().newInstance());
         }
+        int uid = Process.myUid();
+        String opPkg = uid == Process.ROOT_UID ? "root" : "com.android.shell";
         shell = context.createPackageContext("com.android.shell", 0);
         // createPackageContext inherits the caller's op package and attribution.
-        // Telephony verifies both against the shell UID, so replace both together.
+        // Telephony verifies both against the calling UID (root=0, shell=2000), so replace both together.
         java.lang.reflect.Field opPackage = shell.getClass().getDeclaredField("mOpPackageName");
-        opPackage.setAccessible(true); opPackage.set(shell, "com.android.shell");
+        opPackage.setAccessible(true); opPackage.set(shell, opPkg);
         java.lang.reflect.Field attribution = shell.getClass().getDeclaredField("mAttributionSource");
         attribution.setAccessible(true);
-        attribution.set(shell, new AttributionSource.Builder(android.os.Process.myUid())
-                .setPackageName("com.android.shell").build());
+        attribution.set(shell, new AttributionSource.Builder(uid)
+                .setPackageName(opPkg).build());
+        Log.i(TAG, "SimUserService initialized: uid=" + uid + " opPkg=" + opPkg);
+    }
+
+    private SubscriptionInfo requireSubscription(int id) {
+        for (SubscriptionInfo info : subscriptions()) {
+            if (info.getSubscriptionId() == id) return info;
+        }
+        throw new IllegalArgumentException("Selected subscription is no longer active");
+    }
+
+    private TelephonyManager phoneFor(int id) {
+        return shell.getSystemService(TelephonyManager.class).createForSubscriptionId(id);
     }
 
     private TelephonyManager phone(int id) {
-        boolean active = false;
-        for (SubscriptionInfo info : subscriptions()) {
-            if (info.getSubscriptionId() == id) active = true;
-        }
-        if (!active) throw new IllegalArgumentException("Selected subscription is no longer active");
-        return shell.getSystemService(TelephonyManager.class).createForSubscriptionId(id);
+        requireSubscription(id);
+        return phoneFor(id);
+    }
+
+    private int simStateForSlot(int slot) {
+        if (slot < 0) return TelephonyManager.SIM_STATE_UNKNOWN;
+        return shell.getSystemService(TelephonyManager.class).getSimState(slot);
     }
 
     private List<SubscriptionInfo> subscriptions() {
@@ -52,62 +71,155 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     @Override public List<Bundle> getSubscriptions() {
-        List<Bundle> result = new ArrayList<>();
-        for (SubscriptionInfo info : subscriptions()) {
-            Bundle b = new Bundle();
-            b.putInt("id", info.getSubscriptionId());
-            b.putInt("slot", info.getSimSlotIndex());
-            b.putString("carrier", String.valueOf(info.getCarrierName()));
-            b.putString("mcc", info.getMccString());
-            b.putString("mnc", info.getMncString());
-            result.add(b);
+        long token = Binder.clearCallingIdentity();
+        try {
+            List<Bundle> result = new ArrayList<>();
+            for (SubscriptionInfo info : subscriptions()) {
+                Bundle b = new Bundle();
+                b.putInt("id", info.getSubscriptionId());
+                b.putInt("slot", info.getSimSlotIndex());
+                b.putString("carrier", String.valueOf(info.getCarrierName()));
+                b.putString("mcc", info.getMccString());
+                b.putString("mnc", info.getMncString());
+                result.add(b);
+            }
+            return result;
+        } finally {
+            Binder.restoreCallingIdentity(token);
         }
-        return result;
     }
 
     private final java.util.concurrent.ExecutorService stateExecutor=java.util.concurrent.Executors.newSingleThreadExecutor();
     private TelephonyManager watchedPhone;
     private volatile StateCallback stateCallback;
-    private static Bundle registration(ServiceState service){
-        Bundle result=new Bundle();boolean known=false,home=false,roaming=false;
-        try{if(service!=null)for(Object info:(List<?>)ServiceState.class.getMethod("getNetworkRegistrationInfoList").invoke(service)){
-            int transport=(int)info.getClass().getMethod("getTransportType").invoke(info);if(transport!=1)continue;
-            int state=(int)info.getClass().getMethod("getRegistrationState").invoke(info);
-            known=true;home|=state==1;roaming|=state==5;
-        }}catch(Exception e){known=false;}
-        result.putString("registration",!known ? "UNKNOWN" : roaming ? "ROAMING" : home ? "HOME" : "NOT_REGISTERED");
-        result.putBoolean("isolated",known && !home && !roaming);return result;
+    private static Boolean invokeBoolean(Object target, String... names) {
+        for (String name : names) {
+            try {
+                Object value = target.getClass().getMethod(name).invoke(target);
+                if (value instanceof Boolean) return (Boolean) value;
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        return null;
     }
-    @Override public Bundle getRegistration(int id){
-        TelephonyManager tm=phone(id);Bundle b=registration(tm.getServiceState());b.putBoolean("ready",tm.getSimState()==TelephonyManager.SIM_STATE_READY);return b;
+    private static Bundle registration(ServiceState service) {
+        Bundle result = new Bundle();
+        boolean known = false, home = false, roaming = false;
+        if (service == null) {
+            Log.w(TAG, "registration: ServiceState is null");
+        } else {
+            try {
+                List<?> infos = (List<?>) ServiceState.class.getMethod("getNetworkRegistrationInfoList").invoke(service);
+                if (infos != null) {
+                    for (Object info : infos) {
+                        int transport = (int) info.getClass().getMethod("getTransportType").invoke(info);
+                        if (transport != 1) continue;
+                        try {
+                            int state = (int) info.getClass().getMethod("getRegistrationState").invoke(info);
+                            known = true;
+                            home |= state == 1;
+                            roaming |= state == 5;
+                        } catch (ReflectiveOperationException stateErr) {
+                            Boolean reg = invokeBoolean(info, "isNetworkRegistered", "isRegistered");
+                            Boolean roam = invokeBoolean(info, "isNetworkRoaming", "isRoaming");
+                            if (reg != null) {
+                                known = true;
+                                boolean isRoam = reg && Boolean.TRUE.equals(roam);
+                                roaming |= isRoam;
+                                home |= reg && !isRoam;
+                            } else {
+                                Log.w(TAG, "registration: unable to read WWAN state", stateErr);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "registration: failed to inspect ServiceState", e);
+                known = false;
+            }
+            if (!known) {
+                Log.w(TAG, "registration: no WWAN NetworkRegistrationInfo found in " + service);
+            }
+        }
+        result.putString("registration", !known ? "UNKNOWN" : roaming ? "ROAMING" : home ? "HOME" : "NOT_REGISTERED");
+        result.putBoolean("isolated", known && !home && !roaming);
+        return result;
+    }
+    @Override public Bundle getRegistration(int id) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            SubscriptionInfo info = requireSubscription(id);
+            TelephonyManager tm = phoneFor(id);
+            Bundle b = registration(tm.getServiceState());
+            b.putBoolean("ready", simStateForSlot(info.getSimSlotIndex()) == TelephonyManager.SIM_STATE_READY);
+            return b;
+        } catch (RuntimeException e) {
+            Log.e(TAG, "getRegistration(" + id + ") failed", e);
+            throw e;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
     private final class StateCallback extends android.telephony.TelephonyCallback implements android.telephony.TelephonyCallback.ServiceStateListener {
         final int id;final ISimStateListener sink;
         StateCallback(int id,ISimStateListener sink){this.id=id;this.sink=sink;}
-        public void onServiceStateChanged(ServiceState service){
-            if(stateCallback!=this)return;Bundle b=registration(service);
-            try{sink.onRegistrationChanged(id,b.getString("registration"),phone(id).getSimState()==TelephonyManager.SIM_STATE_READY,b.getBoolean("isolated"));}
-            catch(Exception ignored){}
+        @Override public void onServiceStateChanged(ServiceState service) {
+            if (stateCallback != this) return;
+            long token = Binder.clearCallingIdentity();
+            try {
+                Bundle b = registration(service);
+                SubscriptionInfo info = requireSubscription(id);
+                boolean ready = simStateForSlot(info.getSimSlotIndex()) == TelephonyManager.SIM_STATE_READY;
+                sink.onRegistrationChanged(id, b.getString("registration"), ready, b.getBoolean("isolated"));
+            } catch (Exception e) {
+                Log.w(TAG, "onServiceStateChanged(" + id + ") dispatch failed", e);
+            } finally {
+                Binder.restoreCallingIdentity(token);
+            }
         }
     }
-    @Override public synchronized void watchRegistration(int id,ISimStateListener listener){
-        if(watchedPhone!=null && stateCallback!=null)watchedPhone.unregisterTelephonyCallback(stateCallback);
-        stateCallback=null;watchedPhone=null;if(listener==null)return;
-        watchedPhone=phone(id);stateCallback=new StateCallback(id,listener);
-        watchedPhone.registerTelephonyCallback(stateExecutor,stateCallback);
-        stateCallback.onServiceStateChanged(watchedPhone.getServiceState());
+    @Override public synchronized void watchRegistration(int id, ISimStateListener listener) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            if (watchedPhone != null && stateCallback != null) {
+                try {
+                    watchedPhone.unregisterTelephonyCallback(stateCallback);
+                } catch (Exception e) {
+                    Log.w(TAG, "unregisterTelephonyCallback failed", e);
+                }
+            }
+            stateCallback = null;
+            watchedPhone = null;
+            if (listener == null) return;
+            requireSubscription(id);
+            TelephonyManager nextPhone = phoneFor(id);
+            StateCallback nextCallback = new StateCallback(id, listener);
+            watchedPhone = nextPhone;
+            stateCallback = nextCallback;
+            try {
+                nextPhone.registerTelephonyCallback(stateExecutor, nextCallback);
+            } catch (RuntimeException e) {
+                watchedPhone = null;
+                stateCallback = null;
+                Log.e(TAG, "watchRegistration(" + id + ") failed", e);
+                throw e;
+            }
+            nextCallback.onServiceStateChanged(nextPhone.getServiceState());
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     private final java.util.Map<Integer, String> psiSmscCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override public Bundle getSim(int id) {
-        TelephonyManager tm = phone(id);
-        Bundle b = new Bundle();
-        int slot = -1;
-        for (SubscriptionInfo info : subscriptions()) {
-            if (info.getSubscriptionId() == id) slot = info.getSimSlotIndex();
-        }
-        int state = shell.getSystemService(TelephonyManager.class).getSimState(slot);
+        long token = Binder.clearCallingIdentity();
+        try {
+            SubscriptionInfo info = requireSubscription(id);
+            TelephonyManager tm = phoneFor(id);
+            Bundle b = new Bundle();
+            int slot = info.getSimSlotIndex();
+            int state = simStateForSlot(slot);
         b.putInt("slot",slot);
         b.putBoolean("ready", state == TelephonyManager.SIM_STATE_READY);
         b.putInt("simState", state);
@@ -148,10 +260,16 @@ public class SimUserService extends ISimBridge.Stub {
             String found = readPsiSmsc(tm);
             return found == null ? "" : found;
         });
-        if (!psiSmsc.isEmpty()) {
-            b.putString("psiSmsc", psiSmsc);
+            if (!psiSmsc.isEmpty()) {
+                b.putString("psiSmsc", psiSmsc);
+            }
+            return b;
+        } catch (RuntimeException e) {
+            Log.e(TAG, "getSim(" + id + ") failed", e);
+            throw e;
+        } finally {
+            Binder.restoreCallingIdentity(token);
         }
-        return b;
     }
 
     /** 3GPP TS 31.102 Section 4.2.91 / TS 31.103 Section 4.2.15 EF_PSISMSC (0x6FE5) reader. */
@@ -246,12 +364,22 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     @Override public byte[] authenticate(int id, byte[] rand, byte[] autn) {
-        return authenticateApplication(id, rand, autn, TelephonyManager.APPTYPE_USIM);
+        long token = Binder.clearCallingIdentity();
+        try {
+            return authenticateApplication(id, rand, autn, TelephonyManager.APPTYPE_USIM);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     @Override public byte[] authenticateIms(int id, byte[] rand, byte[] autn) {
-        boolean isim = "ISIM".equals(getSim(id).getString("imsIdentitySource"));
-        return authenticateApplication(id, rand, autn, isim ? TelephonyManager.APPTYPE_ISIM : TelephonyManager.APPTYPE_USIM);
+        long token = Binder.clearCallingIdentity();
+        try {
+            boolean isim = "ISIM".equals(getSim(id).getString("imsIdentitySource"));
+            return authenticateApplication(id, rand, autn, isim ? TelephonyManager.APPTYPE_ISIM : TelephonyManager.APPTYPE_USIM);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     private byte[] authenticateApplication(int id, byte[] rand, byte[] autn, int appType) {
