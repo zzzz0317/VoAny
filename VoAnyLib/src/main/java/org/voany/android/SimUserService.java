@@ -1,9 +1,13 @@
 package org.voany.android;
 
+import android.app.AppOpsManager;
+import android.app.AsyncNotedAppOp;
+import android.app.SyncNotedAppOp;
 import android.content.Context;
 import android.content.AttributionSource;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.os.Process;
 import android.telephony.ServiceState;
 import android.telephony.SubscriptionInfo;
@@ -21,7 +25,23 @@ public class SimUserService extends ISimBridge.Stub {
     private static final String TAG = "VoAnySim";
     private final Context shell;
 
+    private static void disableAppOpsMessageCollector() {
+        try {
+            java.lang.reflect.Field field = AppOpsManager.class.getDeclaredField("sMessageCollector");
+            field.setAccessible(true);
+            field.set(null, new AppOpsManager.OnOpNotedCallback() {
+                @Override public void onNoted(SyncNotedAppOp op) {}
+                @Override public void onSelfNoted(SyncNotedAppOp op) {}
+                @Override public void onAsyncNoted(AsyncNotedAppOp asyncOp) {}
+            });
+            Log.i(TAG, "Disabled AppOpsManager.sMessageCollector");
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to disable AppOpsManager.sMessageCollector", t);
+        }
+    }
+
     public SimUserService(Context context) throws Exception {
+        disableAppOpsMessageCollector();
         // app_process UserServices do not run the application's telephony initializer.
         Class<?> initializer = Class.forName("android.telephony.TelephonyFrameworkInitializer");
         if (initializer.getMethod("getTelephonyServiceManager").invoke(null) == null) {
@@ -232,7 +252,7 @@ public class SimUserService extends ISimBridge.Stub {
                     Integer.parseInt(operator.substring(3))) + ".mcc" + operator.substring(0, 3)
                     + ".3gppnetwork.org";
             b.putString("epdg", "epdg." + realm.replace(".3gppnetwork.org", ".pub.3gppnetwork.org"));
-            String imsi = tm.getSubscriberId();
+            String imsi = readSubscriberId(tm, id);
             if (imsi != null && imsi.matches("[0-9]{5,15}")) {
                 b.putString("nai", "0" + imsi + "@nai." + realm);
                 String domain = realm.replace("epc.", "ims.");
@@ -270,6 +290,123 @@ public class SimUserService extends ISimBridge.Stub {
         } finally {
             Binder.restoreCallingIdentity(token);
         }
+    }
+
+    private static String readSubscriberId(TelephonyManager tm, int id) {
+        try {
+            String imsi = tm.getSubscriberId();
+            if (imsi != null && imsi.matches("[0-9]{5,15}")) return imsi;
+        } catch (SecurityException e) {
+            Log.w(TAG, "getSubscriberId denied, trying fallbacks: " + e.getMessage());
+        }
+        String viaSubInfo = readSubscriberIdViaPhoneSubInfo(id);
+        if (viaSubInfo != null) return viaSubInfo;
+        return readEfImsi(tm);
+    }
+
+    private static String readSubscriberIdViaPhoneSubInfo(int id) {
+        try {
+            IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "iphonesubinfo");
+            if (binder == null) return null;
+            Object subInfo = Class.forName("com.android.internal.telephony.IPhoneSubInfo$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (subInfo == null) return null;
+            Object result;
+            try {
+                Method m = subInfo.getClass().getMethod("getSubscriberIdForSubscriber",
+                        int.class, String.class, String.class);
+                result = m.invoke(subInfo, id, null, null);
+            } catch (NoSuchMethodException e) {
+                Method m = subInfo.getClass().getMethod("getSubscriberIdForSubscriber",
+                        int.class, String.class);
+                result = m.invoke(subInfo, id, null);
+            }
+            if (result instanceof String) {
+                String imsi = (String) result;
+                if (imsi.matches("[0-9]{5,15}")) {
+                    Log.i(TAG, "IMSI read via IPhoneSubInfo(null) len=" + imsi.length());
+                    return imsi;
+                }
+            }
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Log.w(TAG, "IPhoneSubInfo null-package fallback failed: "
+                    + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+        }
+        return null;
+    }
+
+    /** 3GPP TS 31.102 Section 4.2.2 EF_IMSI (0x6F07) fallback reader (no callingPackage check). */
+    private static String readEfImsi(TelephonyManager tm) {
+        String[] paths = new String[]{"3F007FFF", "3F007F20"};
+        try {
+            Method io = TelephonyManager.class.getMethod("iccExchangeSimIO",
+                    int.class, int.class, int.class, int.class, int.class, String.class);
+            for (String path : paths) {
+                try {
+                    byte[] resp = (byte[]) io.invoke(tm, 0x6F07, 0xB0, 0, 0, 9, path);
+                    if (resp != null && resp.length == 2 && (resp[0] & 0xFF) == 0x6C) {
+                        resp = (byte[]) io.invoke(tm, 0x6F07, 0xB0, 0, 0, resp[1] & 0xFF, path);
+                    }
+                    String imsi = parseEfImsi(resp);
+                    if (imsi != null) {
+                        Log.i(TAG, "EF_IMSI (" + path + ") ok len=" + imsi.length());
+                        return imsi;
+                    }
+                    String sw = (resp != null && resp.length >= 2)
+                            ? String.format(java.util.Locale.ROOT, "%02X%02X",
+                                    resp[resp.length - 2] & 0xFF, resp[resp.length - 1] & 0xFF)
+                            : "none";
+                    Log.i(TAG, "EF_IMSI (" + path + ") empty/invalid len="
+                            + (resp == null ? -1 : resp.length) + " sw=" + sw);
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    Log.i(TAG, "EF_IMSI (" + path + ") err=" + cause.getClass().getSimpleName());
+                }
+            }
+        } catch (Exception e) {
+            Log.i(TAG, "EF_IMSI unavailable: " + e.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    /** Parse 3GPP TS 31.102 Section 4.2.2 EF_IMSI (0x6F07) binary contents. */
+    public static String parseEfImsi(byte[] data) {
+        if (data == null || data.length < 3) return null;
+        int len = data[0] & 0xFF;
+        if (len < 1 || len > 8) return null;
+        int end = data.length;
+        if (end == 1 + len + 2
+                && (data[end - 2] & 0xFF) == 0x90
+                && (data[end - 1] & 0xFF) == 0x00) {
+            end -= 2;
+        }
+        if (1 + len > end) return null;
+        int b1 = data[1] & 0xFF;
+        if ((b1 & 0x07) != 0x01) return null;
+        boolean odd = (b1 & 0x08) != 0;
+        StringBuilder sb = new StringBuilder(15);
+        int first = (b1 >>> 4) & 0x0F;
+        if (first > 9) return null;
+        sb.append((char) ('0' + first));
+        for (int i = 2; i <= len; i++) {
+            int b = data[i] & 0xFF;
+            int lo = b & 0x0F;
+            if (lo == 0x0F) break;
+            if (lo > 9) return null;
+            sb.append((char) ('0' + lo));
+            int hi = (b >>> 4) & 0x0F;
+            if (i == len && !odd) {
+                if (hi != 0x0F) return null;
+            } else {
+                if (hi == 0x0F) break;
+                if (hi > 9) return null;
+                sb.append((char) ('0' + hi));
+            }
+        }
+        String imsi = sb.toString();
+        return imsi.matches("[0-9]{5,15}") ? imsi : null;
     }
 
     /** 3GPP TS 31.102 Section 4.2.91 / TS 31.103 Section 4.2.15 EF_PSISMSC (0x6FE5) reader. */
@@ -411,6 +548,9 @@ public class SimUserService extends ISimBridge.Stub {
                         + ", firstLength=" + (decoded.length > 1 ? decoded[1] & 255 : -1));
                 Arrays.fill(decoded, (byte) 0); throw e;
             }
+        } catch (RuntimeException e) {
+            Log.e(TAG, "authenticate(" + id + ", appType=" + appType + ") failed", e);
+            throw e;
         } finally {
             Arrays.fill(challenge, (byte) 0);
             Arrays.fill(rand, (byte) 0);
