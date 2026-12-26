@@ -230,6 +230,7 @@ public class SimUserService extends ISimBridge.Stub {
         }
     }
 
+    private final java.util.Map<Integer, String> imsiCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<Integer, String> psiSmscCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override public Bundle getSim(int id) {
@@ -271,11 +272,19 @@ public class SimUserService extends ISimBridge.Stub {
                 b.putString("impi", impi); b.putString("impu", impus[0]); b.putString("imsDomain", domain);
                 b.putString("imsIdentitySource", "ISIM");
             }
-        } catch (ReflectiveOperationException ignored) { }
+        } catch (ReflectiveOperationException e) {
+            if (e.getCause() instanceof SecurityException) {
+                Log.w(TAG, "ISIM identity denied: " + e.getCause().getMessage());
+            }
+        }
         try {
             String smsc=shell.getSystemService(android.telephony.SmsManager.class).createForSubscriptionId(id).getSmscAddress();
             if(smsc!=null){smsc=smsc.trim();if(smsc.matches("\\+?[0-9]{1,20}"))b.putString("smsc",smsc);}
-        } catch (RuntimeException ignored) { }
+        } catch (RuntimeException e) {
+            if (e instanceof SecurityException) {
+                Log.w(TAG, "getSmscAddress denied: " + e.getMessage());
+            }
+        }
         String psiSmsc = psiSmscCache.computeIfAbsent(id, k -> {
             String found = readPsiSmsc(tm);
             return found == null ? "" : found;
@@ -292,16 +301,334 @@ public class SimUserService extends ISimBridge.Stub {
         }
     }
 
-    private static String readSubscriberId(TelephonyManager tm, int id) {
+    private String readSubscriberId(TelephonyManager tm, int id) {
+        String cached = imsiCache.get(id);
+        if (cached != null) return cached;
         try {
             String imsi = tm.getSubscriberId();
             if (imsi != null && imsi.matches("[0-9]{5,15}")) return imsi;
         } catch (SecurityException e) {
             Log.w(TAG, "getSubscriberId denied, trying fallbacks: " + e.getMessage());
         }
-        String viaSubInfo = readSubscriberIdViaPhoneSubInfo(id);
-        if (viaSubInfo != null) return viaSubInfo;
-        return readEfImsi(tm);
+        String imsi = null;
+        if (Process.myUid() == Process.ROOT_UID) {
+            imsi = readSubscriberIdAsShell(id);
+        }
+        if (imsi == null) imsi = readEfImsiLogicalChannel(tm);
+        if (imsi == null) imsi = readSubscriberIdViaPhoneSubInfo(id);
+        if (imsi == null) imsi = readEfImsi(tm);
+        if (imsi != null && imsi.matches("[0-9]{5,15}")) {
+            imsiCache.put(id, imsi);
+            return imsi;
+        }
+        return null;
+    }
+
+    private static String readSubscriberIdAsShell(int id) {
+        String imsi = callPhoneSubInfoAsShell(
+                "getSubscriberIdForSubscriber",
+                new Class<?>[][]{
+                        {int.class, String.class, String.class},
+                        {int.class, String.class}
+                },
+                new Object[][]{
+                        {id, "com.android.shell", null},
+                        {id, "com.android.shell"}
+                });
+        if (imsi != null && imsi.matches("[0-9]{5,15}")) {
+            Log.i(TAG, "IMSI read via shell IPC len=" + imsi.length());
+            return imsi;
+        }
+        return null;
+    }
+
+    private static String authenticateViaShell(int id, int appType, int authType, String challengeB64) {
+        String resp = callPhoneSubInfoAsShell(
+                "getIccSimChallengeResponse",
+                new Class<?>[][]{
+                        {int.class, int.class, int.class, String.class, String.class, String.class},
+                        {int.class, int.class, int.class, String.class, String.class},
+                        {int.class, int.class, int.class, String.class}
+                },
+                new Object[][]{
+                        {id, appType, authType, challengeB64, "com.android.shell", null},
+                        {id, appType, authType, challengeB64, "com.android.shell"},
+                        {id, appType, authType, challengeB64}
+                });
+        if (resp != null && !resp.isEmpty()) {
+            Log.i(TAG, "AKA response read via shell IPC");
+            return resp;
+        }
+        return null;
+    }
+
+    private static String callPhoneSubInfoAsShell(String methodName,
+            Class<?>[][] paramCandidates, Object[][] argCandidates) {
+        try {
+            Class<?> stubClass = Class.forName("com.android.internal.telephony.IPhoneSubInfo$Stub");
+            java.lang.reflect.Field txField = stubClass.getDeclaredField("TRANSACTION_" + methodName);
+            txField.setAccessible(true);
+            int txCode = txField.getInt(null);
+            Class<?> ifaceClass = Class.forName("com.android.internal.telephony.IPhoneSubInfo");
+            int matched = -1;
+            for (int i = 0; i < paramCandidates.length; i++) {
+                try {
+                    ifaceClass.getMethod(methodName, paramCandidates[i]);
+                    matched = i;
+                    break;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (matched < 0) {
+                Log.w(TAG, methodName + " via shell: no matching IPhoneSubInfo signature");
+                return null;
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add("/system/bin/service");
+            // "--" stops getopt(argc, argv, "h?") in service.cpp from parsing "-1" as an option.
+            cmd.add("--");
+            cmd.add("call");
+            cmd.add("iphonesubinfo");
+            cmd.add(String.valueOf(txCode));
+            Class<?>[] params = paramCandidates[matched];
+            Object[] args = argCandidates[matched];
+            for (int i = 0; i < params.length; i++) {
+                if (params[i] == int.class) {
+                    cmd.add("i32");
+                    cmd.add(String.valueOf(args[i]));
+                } else if (params[i] == String.class) {
+                    if (args[i] == null) {
+                        cmd.add("i32");
+                        cmd.add("-1");
+                    } else {
+                        cmd.add("s16");
+                        cmd.add((String) args[i]);
+                    }
+                }
+            }
+            return runServiceCallAsShell(cmd, methodName);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Log.w(TAG, methodName + " via shell setup failed: "
+                    + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+            return null;
+        }
+    }
+
+    private static String runServiceCallAsShell(List<String> cmd, String label) {
+        final byte[][] rawHolder = new byte[1][];
+        final String[] errHolder = new String[1];
+        final java.lang.Process[] procHolder = new java.lang.Process[1];
+        Thread worker = new Thread(() -> {
+            java.lang.Process proc = null;
+            try {
+                // Bionic setgid/setuid are per-thread raw syscalls; ART uses vfork() on this thread.
+                Class<?> osClass = Class.forName("android.system.Os");
+                osClass.getMethod("setgid", int.class).invoke(null, Process.SHELL_UID);
+                osClass.getMethod("setuid", int.class).invoke(null, Process.SHELL_UID);
+                proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                procHolder[0] = proc;
+                java.io.InputStream in = proc.getInputStream();
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[1024];
+                boolean truncated = false;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    int remaining = 32768 - out.size();
+                    if (n > remaining) {
+                        out.write(buf, 0, remaining);
+                        truncated = true;
+                        break;
+                    }
+                    out.write(buf, 0, n);
+                }
+                int exit = proc.waitFor();
+                String stdout = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                byte[] parsed = truncated ? null : parseServiceCallParcelBytes(stdout);
+                if (parsed != null) {
+                    rawHolder[0] = parsed;
+                } else {
+                    int nl = stdout.indexOf('\n');
+                    String firstLine = (nl >= 0 ? stdout.substring(0, nl) : stdout).trim();
+                    String safeDetail = "";
+                    if (firstLine.startsWith("Result: Parcel(Error:")
+                            || firstLine.startsWith("Result: Parcel(NULL)")
+                            || firstLine.startsWith("service:")) {
+                        safeDetail = " msg=" + firstLine;
+                    }
+                    errHolder[0] = "exit=" + exit + " len=" + out.size()
+                            + (truncated ? " truncated" : "") + safeDetail;
+                }
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                errHolder[0] = cause.getClass().getSimpleName() + ": " + cause.getMessage();
+            } finally {
+                if (proc != null) proc.destroyForcibly();
+            }
+        }, "voany-shell-ipc");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            worker.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            java.lang.Process p = procHolder[0];
+            if (p != null) p.destroyForcibly();
+            worker.interrupt();
+            Log.w(TAG, label + " via shell interrupted");
+            return null;
+        }
+        if (worker.isAlive()) {
+            java.lang.Process p = procHolder[0];
+            if (p != null) p.destroyForcibly();
+            worker.interrupt();
+            Log.w(TAG, label + " via shell timed out");
+            return null;
+        }
+        byte[] raw = rawHolder[0];
+        if (raw == null) {
+            Log.w(TAG, label + " via shell failed: " + errHolder[0]);
+            return null;
+        }
+        android.os.Parcel reply = android.os.Parcel.obtain();
+        try {
+            reply.unmarshall(raw, 0, raw.length);
+            reply.setDataPosition(0);
+            reply.readException();
+            return reply.readString();
+        } catch (Throwable t) {
+            Log.w(TAG, label + " via shell remote error: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return null;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    /** Parse `service call` Parcel hex dump into raw bytes in native word order. */
+    public static byte[] parseServiceCallParcelBytes(String output) {
+        if (output == null) return null;
+        int start = output.indexOf("Parcel(");
+        if (start < 0) return null;
+        String body = output.substring(start + "Parcel(".length());
+        String trimmedBody = body.trim();
+        if (trimmedBody.startsWith("Error:") || trimmedBody.startsWith("NULL)")) return null;
+        List<Integer> words = new ArrayList<>();
+        for (String rawLine : body.split("\\r?\\n")) {
+            String line = rawLine;
+            int quote = line.indexOf('\'');
+            boolean done;
+            if (quote >= 0) {
+                int lastQuote = line.lastIndexOf('\'');
+                done = lastQuote > quote && line.indexOf(')', lastQuote + 1) >= 0;
+                line = line.substring(0, quote);
+            } else {
+                int close = line.indexOf(')');
+                done = close >= 0;
+                if (done) line = line.substring(0, close);
+            }
+            int colon = line.indexOf(':');
+            if (colon >= 0) line = line.substring(colon + 1);
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) {
+                for (String tok : trimmed.split("\\s+")) {
+                    if (tok.matches("[0-9a-fA-F]{8}")) {
+                        words.add((int) Long.parseLong(tok, 16));
+                    }
+                }
+            }
+            if (done) break;
+        }
+        if (words.isEmpty()) return null;
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(words.size() * 4)
+                .order(java.nio.ByteOrder.nativeOrder());
+        for (int word : words) buf.putInt(word);
+        return buf.array();
+    }
+
+    /** Read 3GPP TS 31.102 EF_IMSI (0x6F07) via a USIM logical channel (avoids channel-0 6F00). */
+    @SuppressWarnings("deprecation")
+    private static String readEfImsiLogicalChannel(TelephonyManager tm) {
+        int[] p2Candidates = new int[]{0x04, 0x00};
+        for (int p2 : p2Candidates) {
+            android.telephony.IccOpenLogicalChannelResponse open;
+            try {
+                open = tm.iccOpenLogicalChannel("A0000000871002", p2);
+            } catch (Exception e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                Log.i(TAG, "EF_IMSI logical open(p2=" + p2 + ") err=" + cause.getClass().getSimpleName());
+                continue;
+            }
+            if (open == null
+                    || open.getStatus() != android.telephony.IccOpenLogicalChannelResponse.STATUS_NO_ERROR
+                    || open.getChannel() == android.telephony.IccOpenLogicalChannelResponse.INVALID_CHANNEL) {
+                Log.i(TAG, "EF_IMSI logical open(p2=" + p2 + ") status="
+                        + (open == null ? -1 : open.getStatus()));
+                continue;
+            }
+            int channel = open.getChannel();
+            try {
+                String sel = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xA4, 0x00, 0x04, 0x02, "6F07");
+                if (!isApduOk(sel)) {
+                    sel = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xA4, 0x00, 0x0C, 0x02, "6F07");
+                }
+                if (!isApduOk(sel)) {
+                    Log.i(TAG, "EF_IMSI logical select(ch=" + channel + ") sw=" + apduSw(sel));
+                    return null;
+                }
+                String bin = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xB0, 0x00, 0x00, 0x09, "");
+                if (bin != null && bin.length() == 4
+                        && (bin.startsWith("6C") || bin.startsWith("6c"))) {
+                    int le = Integer.parseInt(bin.substring(2, 4), 16);
+                    bin = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xB0, 0x00, 0x00, le, "");
+                }
+                if (isApduOk(bin)) {
+                    byte[] raw = decodeHex(bin);
+                    String imsi = parseEfImsi(raw);
+                    if (imsi != null) {
+                        Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") ok len=" + imsi.length());
+                        return imsi;
+                    }
+                    Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") invalid len="
+                            + (raw == null ? -1 : raw.length) + " sw=" + apduSw(bin));
+                    return null;
+                }
+                Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") read len="
+                        + (bin == null ? -1 : bin.length() / 2) + " sw=" + apduSw(bin));
+                return null;
+            } catch (Exception e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") err=" + cause.getClass().getSimpleName());
+                return null;
+            } finally {
+                try {
+                    tm.iccCloseLogicalChannel(channel);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    public static byte[] decodeHex(String hex) {
+        if (hex == null || (hex.length() & 1) != 0) return null;
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    public static boolean isApduOk(String hex) {
+        return hex != null && hex.length() >= 4 && (hex.length() & 1) == 0 && hex.endsWith("9000");
+    }
+
+    public static String apduSw(String hex) {
+        if (hex == null || hex.length() < 4) return "none";
+        return hex.substring(hex.length() - 4).toUpperCase(java.util.Locale.ROOT);
     }
 
     private static String readSubscriberIdViaPhoneSubInfo(int id) {
@@ -527,8 +854,21 @@ public class SimUserService extends ISimBridge.Stub {
         System.arraycopy(rand, 0, challenge, 1, 16);
         System.arraycopy(autn, 0, challenge, 18, 16);
         try {
-            String response = phone(id).getIccAuthentication(appType,
-                    TelephonyManager.AUTHTYPE_EAP_AKA, Base64.encodeToString(challenge, Base64.NO_WRAP));
+            String challengeB64 = Base64.encodeToString(challenge, Base64.NO_WRAP);
+            String response;
+            try {
+                response = phone(id).getIccAuthentication(appType,
+                        TelephonyManager.AUTHTYPE_EAP_AKA, challengeB64);
+            } catch (SecurityException e) {
+                if (Process.myUid() == Process.ROOT_UID) {
+                    Log.w(TAG, "getIccAuthentication denied as root, trying shell fallback: " + e.getMessage());
+                    response = authenticateViaShell(id, appType,
+                            TelephonyManager.AUTHTYPE_EAP_AKA, challengeB64);
+                    if (response == null) throw e;
+                } else {
+                    throw e;
+                }
+            }
             if (response == null) throw new IllegalStateException("USIM returned no AKA response");
             byte[] decoded = Base64.decode(response, Base64.DEFAULT);
             try {
