@@ -5,10 +5,10 @@ import android.app.AsyncNotedAppOp;
 import android.app.SyncNotedAppOp;
 import android.content.Context;
 import android.content.AttributionSource;
-import android.os.Binder;
 import android.os.Bundle;
-import android.os.IBinder;
+import android.os.Parcel;
 import android.os.Process;
+import android.system.Os;
 import android.telephony.ServiceState;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
@@ -91,82 +91,49 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     @Override public List<Bundle> getSubscriptions() {
-        long token = Binder.clearCallingIdentity();
-        try {
-            List<Bundle> result = new ArrayList<>();
-            for (SubscriptionInfo info : subscriptions()) {
-                Bundle b = new Bundle();
-                b.putInt("id", info.getSubscriptionId());
-                b.putInt("slot", info.getSimSlotIndex());
-                b.putString("carrier", String.valueOf(info.getCarrierName()));
-                b.putString("mcc", info.getMccString());
-                b.putString("mnc", info.getMncString());
-                result.add(b);
-            }
-            return result;
-        } finally {
-            Binder.restoreCallingIdentity(token);
+        List<Bundle> result = new ArrayList<>();
+        for (SubscriptionInfo info : subscriptions()) {
+            Bundle b = new Bundle();
+            b.putInt("id", info.getSubscriptionId());
+            b.putInt("slot", info.getSimSlotIndex());
+            b.putString("carrier", String.valueOf(info.getCarrierName()));
+            b.putString("mcc", info.getMccString());
+            b.putString("mnc", info.getMncString());
+            result.add(b);
         }
+        return result;
     }
 
     private final java.util.concurrent.ExecutorService stateExecutor=java.util.concurrent.Executors.newSingleThreadExecutor();
     private TelephonyManager watchedPhone;
     private volatile StateCallback stateCallback;
-    private static Boolean invokeBoolean(Object target, String... names) {
-        for (String name : names) {
-            try {
-                Object value = target.getClass().getMethod(name).invoke(target);
-                if (value instanceof Boolean) return (Boolean) value;
-            } catch (ReflectiveOperationException ignored) {
-            }
-        }
-        return null;
-    }
     private static Bundle registration(ServiceState service) {
         Bundle result = new Bundle();
         boolean known = false, home = false, roaming = false;
-        if (service == null) {
-            Log.w(TAG, "registration: ServiceState is null");
-        } else {
-            try {
-                List<?> infos = (List<?>) ServiceState.class.getMethod("getNetworkRegistrationInfoList").invoke(service);
+        try {
+            if (service != null) {
+                List<?> infos = (List<?>) ServiceState.class
+                        .getMethod("getNetworkRegistrationInfoList").invoke(service);
                 if (infos != null) {
                     for (Object info : infos) {
                         int transport = (int) info.getClass().getMethod("getTransportType").invoke(info);
                         if (transport != 1) continue;
-                        try {
-                            int state = (int) info.getClass().getMethod("getRegistrationState").invoke(info);
-                            known = true;
-                            home |= state == 1;
-                            roaming |= state == 5;
-                        } catch (ReflectiveOperationException stateErr) {
-                            Boolean reg = invokeBoolean(info, "isNetworkRegistered", "isRegistered");
-                            Boolean roam = invokeBoolean(info, "isNetworkRoaming", "isRoaming");
-                            if (reg != null) {
-                                known = true;
-                                boolean isRoam = reg && Boolean.TRUE.equals(roam);
-                                roaming |= isRoam;
-                                home |= reg && !isRoam;
-                            } else {
-                                Log.w(TAG, "registration: unable to read WWAN state", stateErr);
-                            }
-                        }
+                        int state = (int) info.getClass().getMethod("getRegistrationState").invoke(info);
+                        known = true;
+                        home |= state == 1;
+                        roaming |= state == 5;
                     }
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "registration: failed to inspect ServiceState", e);
-                known = false;
             }
-            if (!known) {
-                Log.w(TAG, "registration: no WWAN NetworkRegistrationInfo found in " + service);
-            }
+        } catch (Exception e) {
+            Log.w(TAG, "registration: failed to inspect ServiceState", e);
+            known = false;
         }
         result.putString("registration", !known ? "UNKNOWN" : roaming ? "ROAMING" : home ? "HOME" : "NOT_REGISTERED");
         result.putBoolean("isolated", known && !home && !roaming);
         return result;
     }
     @Override public Bundle getRegistration(int id) {
-        long token = Binder.clearCallingIdentity();
         try {
             SubscriptionInfo info = requireSubscription(id);
             TelephonyManager tm = phoneFor(id);
@@ -176,8 +143,6 @@ public class SimUserService extends ISimBridge.Stub {
         } catch (RuntimeException e) {
             Log.e(TAG, "getRegistration(" + id + ") failed", e);
             throw e;
-        } finally {
-            Binder.restoreCallingIdentity(token);
         }
     }
     private final class StateCallback extends android.telephony.TelephonyCallback implements android.telephony.TelephonyCallback.ServiceStateListener {
@@ -185,7 +150,6 @@ public class SimUserService extends ISimBridge.Stub {
         StateCallback(int id,ISimStateListener sink){this.id=id;this.sink=sink;}
         @Override public void onServiceStateChanged(ServiceState service) {
             if (stateCallback != this) return;
-            long token = Binder.clearCallingIdentity();
             try {
                 Bundle b = registration(service);
                 SubscriptionInfo info = requireSubscription(id);
@@ -193,102 +157,94 @@ public class SimUserService extends ISimBridge.Stub {
                 sink.onRegistrationChanged(id, b.getString("registration"), ready, b.getBoolean("isolated"));
             } catch (Exception e) {
                 Log.w(TAG, "onServiceStateChanged(" + id + ") dispatch failed", e);
-            } finally {
-                Binder.restoreCallingIdentity(token);
             }
         }
     }
     @Override public synchronized void watchRegistration(int id, ISimStateListener listener) {
-        long token = Binder.clearCallingIdentity();
-        try {
-            if (watchedPhone != null && stateCallback != null) {
-                try {
-                    watchedPhone.unregisterTelephonyCallback(stateCallback);
-                } catch (Exception e) {
-                    Log.w(TAG, "unregisterTelephonyCallback failed", e);
-                }
-            }
-            stateCallback = null;
-            watchedPhone = null;
-            if (listener == null) return;
-            requireSubscription(id);
-            TelephonyManager nextPhone = phoneFor(id);
-            StateCallback nextCallback = new StateCallback(id, listener);
-            watchedPhone = nextPhone;
-            stateCallback = nextCallback;
+        if (watchedPhone != null && stateCallback != null) {
             try {
-                nextPhone.registerTelephonyCallback(stateExecutor, nextCallback);
-            } catch (RuntimeException e) {
-                watchedPhone = null;
-                stateCallback = null;
-                Log.e(TAG, "watchRegistration(" + id + ") failed", e);
-                throw e;
+                watchedPhone.unregisterTelephonyCallback(stateCallback);
+            } catch (Exception e) {
+                Log.w(TAG, "unregisterTelephonyCallback failed", e);
             }
-            nextCallback.onServiceStateChanged(nextPhone.getServiceState());
-        } finally {
-            Binder.restoreCallingIdentity(token);
         }
+        stateCallback = null;
+        watchedPhone = null;
+        if (listener == null) return;
+        requireSubscription(id);
+        TelephonyManager nextPhone = phoneFor(id);
+        StateCallback nextCallback = new StateCallback(id, listener);
+        watchedPhone = nextPhone;
+        stateCallback = nextCallback;
+        try {
+            nextPhone.registerTelephonyCallback(stateExecutor, nextCallback);
+        } catch (RuntimeException e) {
+            watchedPhone = null;
+            stateCallback = null;
+            Log.e(TAG, "watchRegistration(" + id + ") failed", e);
+            throw e;
+        }
+        nextCallback.onServiceStateChanged(nextPhone.getServiceState());
     }
 
     private final java.util.Map<Integer, String> imsiCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<Integer, String> psiSmscCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override public Bundle getSim(int id) {
-        long token = Binder.clearCallingIdentity();
         try {
             SubscriptionInfo info = requireSubscription(id);
             TelephonyManager tm = phoneFor(id);
             Bundle b = new Bundle();
             int slot = info.getSimSlotIndex();
             int state = simStateForSlot(slot);
-        b.putInt("slot",slot);
-        b.putBoolean("ready", state == TelephonyManager.SIM_STATE_READY);
-        b.putInt("simState", state);
-        Bundle registration=registration(tm.getServiceState());
-        b.putAll(registration);
-        String operator = tm.getSimOperator();
-        if (operator != null && operator.matches("[0-9]{5,6}")) {
-            b.putString("mcc", operator.substring(0, 3));
-            String realm = "epc.mnc" + String.format(java.util.Locale.ROOT, "%03d",
-                    Integer.parseInt(operator.substring(3))) + ".mcc" + operator.substring(0, 3)
-                    + ".3gppnetwork.org";
-            b.putString("epdg", "epdg." + realm.replace(".3gppnetwork.org", ".pub.3gppnetwork.org"));
-            String imsi = readSubscriberId(tm, id);
-            if (imsi != null && imsi.matches("[0-9]{5,15}")) {
-                b.putString("nai", "0" + imsi + "@nai." + realm);
-                String domain = realm.replace("epc.", "ims.");
-                b.putString("imsDomain", domain);
-                b.putString("impi", imsi + "@" + domain);
-                b.putString("impu", "sip:" + imsi + "@" + domain);
-                b.putString("imsIdentitySource", "IMSI");
+            b.putInt("slot", slot);
+            b.putBoolean("ready", state == TelephonyManager.SIM_STATE_READY);
+            b.putInt("simState", state);
+            Bundle registration = registration(tm.getServiceState());
+            b.putAll(registration);
+            String operator = tm.getSimOperator();
+            if (operator != null && operator.matches("[0-9]{5,6}")) {
+                b.putString("mcc", operator.substring(0, 3));
+                String realm = "epc.mnc" + String.format(java.util.Locale.ROOT, "%03d",
+                        Integer.parseInt(operator.substring(3))) + ".mcc" + operator.substring(0, 3)
+                        + ".3gppnetwork.org";
+                b.putString("epdg", "epdg." + realm.replace(".3gppnetwork.org", ".pub.3gppnetwork.org"));
+                String imsi = readSubscriberId(tm, id);
+                if (imsi != null && imsi.matches("[0-9]{5,15}")) {
+                    b.putString("nai", "0" + imsi + "@nai." + realm);
+                    String domain = realm.replace("epc.", "ims.");
+                    b.putString("imsDomain", domain);
+                    b.putString("impi", imsi + "@" + domain);
+                    b.putString("impu", "sip:" + imsi + "@" + domain);
+                    b.putString("imsIdentitySource", "IMSI");
+                }
             }
-        }
-        try {
-            String impi = (String)TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
-            String domain = (String)TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
-            String[] impus = (String[])TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
-            if (impi != null && !impi.isEmpty() && domain != null && !domain.isEmpty()
-                    && impus != null && impus.length > 0 && impus[0] != null && !impus[0].isEmpty()) {
-                b.putString("impi", impi); b.putString("impu", impus[0]); b.putString("imsDomain", domain);
-                b.putString("imsIdentitySource", "ISIM");
+            try {
+                String impi = (String) TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
+                String domain = (String) TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
+                String[] impus = (String[]) TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
+                if (impi != null && !impi.isEmpty() && domain != null && !domain.isEmpty()
+                        && impus != null && impus.length > 0 && impus[0] != null && !impus[0].isEmpty()) {
+                    b.putString("impi", impi); b.putString("impu", impus[0]); b.putString("imsDomain", domain);
+                    b.putString("imsIdentitySource", "ISIM");
+                }
+            } catch (ReflectiveOperationException e) {
+                if (e.getCause() instanceof SecurityException) {
+                    Log.w(TAG, "ISIM identity denied: " + e.getCause().getMessage());
+                }
             }
-        } catch (ReflectiveOperationException e) {
-            if (e.getCause() instanceof SecurityException) {
-                Log.w(TAG, "ISIM identity denied: " + e.getCause().getMessage());
+            try {
+                String smsc = shell.getSystemService(android.telephony.SmsManager.class).createForSubscriptionId(id).getSmscAddress();
+                if (smsc != null) { smsc = smsc.trim(); if (smsc.matches("\\+?[0-9]{1,20}")) b.putString("smsc", smsc); }
+            } catch (RuntimeException e) {
+                if (e instanceof SecurityException) {
+                    Log.w(TAG, "getSmscAddress denied: " + e.getMessage());
+                }
             }
-        }
-        try {
-            String smsc=shell.getSystemService(android.telephony.SmsManager.class).createForSubscriptionId(id).getSmscAddress();
-            if(smsc!=null){smsc=smsc.trim();if(smsc.matches("\\+?[0-9]{1,20}"))b.putString("smsc",smsc);}
-        } catch (RuntimeException e) {
-            if (e instanceof SecurityException) {
-                Log.w(TAG, "getSmscAddress denied: " + e.getMessage());
-            }
-        }
-        String psiSmsc = psiSmscCache.computeIfAbsent(id, k -> {
-            String found = readPsiSmsc(tm);
-            return found == null ? "" : found;
-        });
+            String psiSmsc = psiSmscCache.computeIfAbsent(id, k -> {
+                String found = readPsiSmsc(tm);
+                return found == null ? "" : found;
+            });
             if (!psiSmsc.isEmpty()) {
                 b.putString("psiSmsc", psiSmsc);
             }
@@ -296,8 +252,6 @@ public class SimUserService extends ISimBridge.Stub {
         } catch (RuntimeException e) {
             Log.e(TAG, "getSim(" + id + ") failed", e);
             throw e;
-        } finally {
-            Binder.restoreCallingIdentity(token);
         }
     }
 
@@ -308,18 +262,14 @@ public class SimUserService extends ISimBridge.Stub {
             String imsi = tm.getSubscriberId();
             if (imsi != null && imsi.matches("[0-9]{5,15}")) return imsi;
         } catch (SecurityException e) {
-            Log.w(TAG, "getSubscriberId denied, trying fallbacks: " + e.getMessage());
+            Log.w(TAG, "getSubscriberId denied, trying shell fallback: " + e.getMessage());
         }
-        String imsi = null;
         if (Process.myUid() == Process.ROOT_UID) {
-            imsi = readSubscriberIdAsShell(id);
-        }
-        if (imsi == null) imsi = readEfImsiLogicalChannel(tm);
-        if (imsi == null) imsi = readSubscriberIdViaPhoneSubInfo(id);
-        if (imsi == null) imsi = readEfImsi(tm);
-        if (imsi != null && imsi.matches("[0-9]{5,15}")) {
-            imsiCache.put(id, imsi);
-            return imsi;
+            String imsi = readSubscriberIdAsShell(id);
+            if (imsi != null) {
+                imsiCache.put(id, imsi);
+                return imsi;
+            }
         }
         return null;
     }
@@ -328,12 +278,10 @@ public class SimUserService extends ISimBridge.Stub {
         String imsi = callPhoneSubInfoAsShell(
                 "getSubscriberIdForSubscriber",
                 new Class<?>[][]{
-                        {int.class, String.class, String.class},
-                        {int.class, String.class}
+                        {int.class, String.class, String.class}
                 },
                 new Object[][]{
-                        {id, "com.android.shell", null},
-                        {id, "com.android.shell"}
+                        {id, "com.android.shell", null}
                 });
         if (imsi != null && imsi.matches("[0-9]{5,15}")) {
             Log.i(TAG, "IMSI read via shell IPC len=" + imsi.length());
@@ -347,12 +295,10 @@ public class SimUserService extends ISimBridge.Stub {
                 "getIccSimChallengeResponse",
                 new Class<?>[][]{
                         {int.class, int.class, int.class, String.class, String.class, String.class},
-                        {int.class, int.class, int.class, String.class, String.class},
                         {int.class, int.class, int.class, String.class}
                 },
                 new Object[][]{
                         {id, appType, authType, challengeB64, "com.android.shell", null},
-                        {id, appType, authType, challengeB64, "com.android.shell"},
                         {id, appType, authType, challengeB64}
                 });
         if (resp != null && !resp.isEmpty()) {
@@ -415,6 +361,7 @@ public class SimUserService extends ISimBridge.Stub {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private static String runServiceCallAsShell(List<String> cmd, String label) {
         final byte[][] rawHolder = new byte[1][];
         final String[] errHolder = new String[1];
@@ -423,9 +370,8 @@ public class SimUserService extends ISimBridge.Stub {
             java.lang.Process proc = null;
             try {
                 // Bionic setgid/setuid are per-thread raw syscalls; ART uses vfork() on this thread.
-                Class<?> osClass = Class.forName("android.system.Os");
-                osClass.getMethod("setgid", int.class).invoke(null, Process.SHELL_UID);
-                osClass.getMethod("setuid", int.class).invoke(null, Process.SHELL_UID);
+                Os.setgid(Process.SHELL_UID);
+                Os.setuid(Process.SHELL_UID);
                 proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
                 procHolder[0] = proc;
                 java.io.InputStream in = proc.getInputStream();
@@ -490,7 +436,7 @@ public class SimUserService extends ISimBridge.Stub {
             Log.w(TAG, label + " via shell failed: " + errHolder[0]);
             return null;
         }
-        android.os.Parcel reply = android.os.Parcel.obtain();
+        Parcel reply = Parcel.obtain();
         try {
             reply.unmarshall(raw, 0, raw.length);
             reply.setDataPosition(0);
@@ -506,7 +452,7 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     /** Parse `service call` Parcel hex dump into raw bytes in native word order. */
-    public static byte[] parseServiceCallParcelBytes(String output) {
+    static byte[] parseServiceCallParcelBytes(String output) {
         if (output == null) return null;
         int start = output.indexOf("Parcel(");
         if (start < 0) return null;
@@ -544,196 +490,6 @@ public class SimUserService extends ISimBridge.Stub {
                 .order(java.nio.ByteOrder.nativeOrder());
         for (int word : words) buf.putInt(word);
         return buf.array();
-    }
-
-    /** Read 3GPP TS 31.102 EF_IMSI (0x6F07) via a USIM logical channel (avoids channel-0 6F00). */
-    @SuppressWarnings("deprecation")
-    private static String readEfImsiLogicalChannel(TelephonyManager tm) {
-        int[] p2Candidates = new int[]{0x04, 0x00};
-        for (int p2 : p2Candidates) {
-            android.telephony.IccOpenLogicalChannelResponse open;
-            try {
-                open = tm.iccOpenLogicalChannel("A0000000871002", p2);
-            } catch (Exception e) {
-                Throwable cause = e.getCause() != null ? e.getCause() : e;
-                Log.i(TAG, "EF_IMSI logical open(p2=" + p2 + ") err=" + cause.getClass().getSimpleName());
-                continue;
-            }
-            if (open == null
-                    || open.getStatus() != android.telephony.IccOpenLogicalChannelResponse.STATUS_NO_ERROR
-                    || open.getChannel() == android.telephony.IccOpenLogicalChannelResponse.INVALID_CHANNEL) {
-                Log.i(TAG, "EF_IMSI logical open(p2=" + p2 + ") status="
-                        + (open == null ? -1 : open.getStatus()));
-                continue;
-            }
-            int channel = open.getChannel();
-            try {
-                String sel = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xA4, 0x00, 0x04, 0x02, "6F07");
-                if (!isApduOk(sel)) {
-                    sel = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xA4, 0x00, 0x0C, 0x02, "6F07");
-                }
-                if (!isApduOk(sel)) {
-                    Log.i(TAG, "EF_IMSI logical select(ch=" + channel + ") sw=" + apduSw(sel));
-                    return null;
-                }
-                String bin = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xB0, 0x00, 0x00, 0x09, "");
-                if (bin != null && bin.length() == 4
-                        && (bin.startsWith("6C") || bin.startsWith("6c"))) {
-                    int le = Integer.parseInt(bin.substring(2, 4), 16);
-                    bin = tm.iccTransmitApduLogicalChannel(channel, 0x00, 0xB0, 0x00, 0x00, le, "");
-                }
-                if (isApduOk(bin)) {
-                    byte[] raw = decodeHex(bin);
-                    String imsi = parseEfImsi(raw);
-                    if (imsi != null) {
-                        Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") ok len=" + imsi.length());
-                        return imsi;
-                    }
-                    Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") invalid len="
-                            + (raw == null ? -1 : raw.length) + " sw=" + apduSw(bin));
-                    return null;
-                }
-                Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") read len="
-                        + (bin == null ? -1 : bin.length() / 2) + " sw=" + apduSw(bin));
-                return null;
-            } catch (Exception e) {
-                Throwable cause = e.getCause() != null ? e.getCause() : e;
-                Log.i(TAG, "EF_IMSI (logical ch=" + channel + ") err=" + cause.getClass().getSimpleName());
-                return null;
-            } finally {
-                try {
-                    tm.iccCloseLogicalChannel(channel);
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        return null;
-    }
-
-    public static byte[] decodeHex(String hex) {
-        if (hex == null || (hex.length() & 1) != 0) return null;
-        byte[] out = new byte[hex.length() / 2];
-        for (int i = 0; i < out.length; i++) {
-            int hi = Character.digit(hex.charAt(i * 2), 16);
-            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
-            if (hi < 0 || lo < 0) return null;
-            out[i] = (byte) ((hi << 4) | lo);
-        }
-        return out;
-    }
-
-    public static boolean isApduOk(String hex) {
-        return hex != null && hex.length() >= 4 && (hex.length() & 1) == 0 && hex.endsWith("9000");
-    }
-
-    public static String apduSw(String hex) {
-        if (hex == null || hex.length() < 4) return "none";
-        return hex.substring(hex.length() - 4).toUpperCase(java.util.Locale.ROOT);
-    }
-
-    private static String readSubscriberIdViaPhoneSubInfo(int id) {
-        try {
-            IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
-                    .getMethod("getService", String.class).invoke(null, "iphonesubinfo");
-            if (binder == null) return null;
-            Object subInfo = Class.forName("com.android.internal.telephony.IPhoneSubInfo$Stub")
-                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
-            if (subInfo == null) return null;
-            Object result;
-            try {
-                Method m = subInfo.getClass().getMethod("getSubscriberIdForSubscriber",
-                        int.class, String.class, String.class);
-                result = m.invoke(subInfo, id, null, null);
-            } catch (NoSuchMethodException e) {
-                Method m = subInfo.getClass().getMethod("getSubscriberIdForSubscriber",
-                        int.class, String.class);
-                result = m.invoke(subInfo, id, null);
-            }
-            if (result instanceof String) {
-                String imsi = (String) result;
-                if (imsi.matches("[0-9]{5,15}")) {
-                    Log.i(TAG, "IMSI read via IPhoneSubInfo(null) len=" + imsi.length());
-                    return imsi;
-                }
-            }
-        } catch (Exception e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
-            Log.w(TAG, "IPhoneSubInfo null-package fallback failed: "
-                    + cause.getClass().getSimpleName() + ": " + cause.getMessage());
-        }
-        return null;
-    }
-
-    /** 3GPP TS 31.102 Section 4.2.2 EF_IMSI (0x6F07) fallback reader (no callingPackage check). */
-    private static String readEfImsi(TelephonyManager tm) {
-        String[] paths = new String[]{"3F007FFF", "3F007F20"};
-        try {
-            Method io = TelephonyManager.class.getMethod("iccExchangeSimIO",
-                    int.class, int.class, int.class, int.class, int.class, String.class);
-            for (String path : paths) {
-                try {
-                    byte[] resp = (byte[]) io.invoke(tm, 0x6F07, 0xB0, 0, 0, 9, path);
-                    if (resp != null && resp.length == 2 && (resp[0] & 0xFF) == 0x6C) {
-                        resp = (byte[]) io.invoke(tm, 0x6F07, 0xB0, 0, 0, resp[1] & 0xFF, path);
-                    }
-                    String imsi = parseEfImsi(resp);
-                    if (imsi != null) {
-                        Log.i(TAG, "EF_IMSI (" + path + ") ok len=" + imsi.length());
-                        return imsi;
-                    }
-                    String sw = (resp != null && resp.length >= 2)
-                            ? String.format(java.util.Locale.ROOT, "%02X%02X",
-                                    resp[resp.length - 2] & 0xFF, resp[resp.length - 1] & 0xFF)
-                            : "none";
-                    Log.i(TAG, "EF_IMSI (" + path + ") empty/invalid len="
-                            + (resp == null ? -1 : resp.length) + " sw=" + sw);
-                } catch (Exception e) {
-                    Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    Log.i(TAG, "EF_IMSI (" + path + ") err=" + cause.getClass().getSimpleName());
-                }
-            }
-        } catch (Exception e) {
-            Log.i(TAG, "EF_IMSI unavailable: " + e.getClass().getSimpleName());
-        }
-        return null;
-    }
-
-    /** Parse 3GPP TS 31.102 Section 4.2.2 EF_IMSI (0x6F07) binary contents. */
-    public static String parseEfImsi(byte[] data) {
-        if (data == null || data.length < 3) return null;
-        int len = data[0] & 0xFF;
-        if (len < 1 || len > 8) return null;
-        int end = data.length;
-        if (end == 1 + len + 2
-                && (data[end - 2] & 0xFF) == 0x90
-                && (data[end - 1] & 0xFF) == 0x00) {
-            end -= 2;
-        }
-        if (1 + len > end) return null;
-        int b1 = data[1] & 0xFF;
-        if ((b1 & 0x07) != 0x01) return null;
-        boolean odd = (b1 & 0x08) != 0;
-        StringBuilder sb = new StringBuilder(15);
-        int first = (b1 >>> 4) & 0x0F;
-        if (first > 9) return null;
-        sb.append((char) ('0' + first));
-        for (int i = 2; i <= len; i++) {
-            int b = data[i] & 0xFF;
-            int lo = b & 0x0F;
-            if (lo == 0x0F) break;
-            if (lo > 9) return null;
-            sb.append((char) ('0' + lo));
-            int hi = (b >>> 4) & 0x0F;
-            if (i == len && !odd) {
-                if (hi != 0x0F) return null;
-            } else {
-                if (hi == 0x0F) break;
-                if (hi > 9) return null;
-                sb.append((char) ('0' + hi));
-            }
-        }
-        String imsi = sb.toString();
-        return imsi.matches("[0-9]{5,15}") ? imsi : null;
     }
 
     /** 3GPP TS 31.102 Section 4.2.91 / TS 31.103 Section 4.2.15 EF_PSISMSC (0x6FE5) reader. */
@@ -828,22 +584,12 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     @Override public byte[] authenticate(int id, byte[] rand, byte[] autn) {
-        long token = Binder.clearCallingIdentity();
-        try {
-            return authenticateApplication(id, rand, autn, TelephonyManager.APPTYPE_USIM);
-        } finally {
-            Binder.restoreCallingIdentity(token);
-        }
+        return authenticateApplication(id, rand, autn, TelephonyManager.APPTYPE_USIM);
     }
 
     @Override public byte[] authenticateIms(int id, byte[] rand, byte[] autn) {
-        long token = Binder.clearCallingIdentity();
-        try {
-            boolean isim = "ISIM".equals(getSim(id).getString("imsIdentitySource"));
-            return authenticateApplication(id, rand, autn, isim ? TelephonyManager.APPTYPE_ISIM : TelephonyManager.APPTYPE_USIM);
-        } finally {
-            Binder.restoreCallingIdentity(token);
-        }
+        boolean isim = "ISIM".equals(getSim(id).getString("imsIdentitySource"));
+        return authenticateApplication(id, rand, autn, isim ? TelephonyManager.APPTYPE_ISIM : TelephonyManager.APPTYPE_USIM);
     }
 
     private byte[] authenticateApplication(int id, byte[] rand, byte[] autn, int appType) {
